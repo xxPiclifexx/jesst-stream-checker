@@ -1,0 +1,54 @@
+name: Jesst stream checker
+# Runs every 5 minutes on GitHub's free computers (free for public repositories).
+# Each run checks streams about every 90 seconds for ~4.5 minutes, so the site stays up to date.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency:
+  group: stream-checker
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Chess detector model (downloaded once, then cached)
+        uses: actions/cache@v4
+        with:
+          path: model
+          key: chess-detector-v1
+      - name: Check streams
+        env:
+          FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+          TWITCH_CLIENT_ID: ${{ secrets.TWITCH_CLIENT_ID }}
+          TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          MODEL_URL: ${{ secrets.MODEL_URL }}
+          RUN_SECONDS: "270"
+        run: python checker.py
+      # GitHub pauses scheduled jobs in repositories with no activity for 60 days.
+      # This makes a tiny commit every ~40 days so the checker keeps running forever.
+      - name: Keep the schedule alive
+        if: github.event_name == 'schedule'
+        run: |
+          last=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          if [ $((now - last)) -gt 3456000 ]; then
+            git config user.name "jesst-checker"
+            git config user.email "jesst-checker@users.noreply.github.com"
+            date -u > .keepalive
+            git add .keepalive
+            git commit -m "keep the stream checker schedule active"
+            git push
+          fi
