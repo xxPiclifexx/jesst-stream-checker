@@ -1,7 +1,7 @@
 """Jesst stream checker.
 
 Runs on GitHub Actions (free for public repositories). Every ~90 seconds it:
-  1. checks new Twitch and YouTube links (players who pressed "Connect Twitch" / "Connect YouTube" on Jesst)
+  1. checks new Twitch, YouTube and Lichess links (players who pressed "Connect …" in Settings > Linked accounts)
   2. asks Twitch and YouTube which linked channels are live
   3. decides if each live stream is showing chess or Jesst:
        - the streamer is in a Jesst online game right now, or
@@ -9,7 +9,7 @@ Runs on GitHub Actions (free for public repositories). Every ~90 seconds it:
        - (before the detector has looked) Twitch category "Chess" / a title with chess or Jesst
   4. if a live stream stops showing chess, it stays listed for 18 minutes (offSince),
      then the Jesst site hides it. Jesst shows the streamer a countdown during that time.
-Only these Firestore collections are written: streamers, twitchLink and ytLink (deleted after use), config/checker.
+Only these Firestore collections are written: streamers, lichessAcc, twitchLink / ytLink / lichessLink (deleted after use), config/checker.
 """
 import ast, io, json, os, re, sys, time, xml.etree.ElementTree as ET
 
@@ -346,6 +346,37 @@ class Checker:
             except Exception as e:
                 log("youtube link error", uid, e)
 
+    def process_lichess_links(self):
+        """Players who pressed Connect Lichess: confirm whose account the token belongs to, save it, revoke the token."""
+        links = self.st.all("lichessLink")
+        for uid, l in links.items():
+            tok = l.get("token", "")
+            try:
+                r = requests.get("https://lichess.org/api/account", headers={**UA, "Authorization": "Bearer " + tok}, timeout=20)
+                if r.status_code in (401, 403):
+                    log("lichess link for", uid, "is not valid, removed")
+                    self.st.delete("lichessLink", uid)
+                    continue
+                if not r.ok:
+                    continue  # Lichess busy: try again next round
+                a = r.json()
+                lid, name = a.get("id"), a.get("username")
+                if not lid:
+                    self.st.delete("lichessLink", uid)
+                    continue
+                for oid, o in self.st.all("lichessAcc").items():  # one Jesst account per Lichess account
+                    if oid != uid and o.get("id") == lid:
+                        self.st.delete("lichessAcc", oid)
+                self.st.set("lichessAcc", uid, {"id": lid, "username": name, "t": self.ms()}, merge=False)
+                self.st.delete("lichessLink", uid)
+                try:
+                    requests.delete("https://lichess.org/api/token", headers={**UA, "Authorization": "Bearer " + tok}, timeout=20)
+                except Exception:
+                    pass
+                log("linked lichess", name, "to", uid)
+            except Exception as e:
+                log("lichess link error", uid, e)
+
     # 2 + 3 + 4. live status and chess check
     def decide(self, sid, s, live, title, game, thumb, in_jesst, twitch_chess):
         now_ms = self.ms()
@@ -491,6 +522,7 @@ def main():
         t0 = time.time()
         c.process_links()
         c.process_yt_links()
+        c.process_lichess_links()
         c.check_once()
         if time.time() - beat > 280:
             c.heartbeat()
