@@ -1,7 +1,7 @@
 """Jesst stream checker.
 
 Runs on GitHub Actions (free for public repositories). Every ~90 seconds it:
-  1. checks new Twitch links (players who pressed "Connect Twitch" on Jesst)
+  1. checks new Twitch and YouTube links (players who pressed "Connect Twitch" / "Connect YouTube" on Jesst)
   2. asks Twitch and YouTube which linked channels are live
   3. decides if each live stream is showing chess or Jesst:
        - the streamer is in a Jesst online game right now, or
@@ -9,7 +9,7 @@ Runs on GitHub Actions (free for public repositories). Every ~90 seconds it:
        - (before the detector has looked) Twitch category "Chess" / a title with chess or Jesst
   4. if a live stream stops showing chess, it stays listed for 18 minutes (offSince),
      then the Jesst site hides it. Jesst shows the streamer a countdown during that time.
-Only these Firestore collections are written: streamers, twitchLink (deleted after use), config/checker.
+Only these Firestore collections are written: streamers, twitchLink and ytLink (deleted after use), config/checker.
 """
 import ast, io, json, os, re, sys, time, xml.etree.ElementTree as ET
 
@@ -308,6 +308,44 @@ class Checker:
             except Exception as e:
                 log("link error", uid, e)
 
+    def process_yt_links(self):
+        """Players who pressed Connect YouTube: confirm the Google login belongs to our app, read THEIR channel, link it."""
+        links = self.st.all("ytLink")
+        if not links:
+            return
+        cid = (self.st.get("config", "google") or {}).get("clientId", "")
+        for uid, l in links.items():
+            try:
+                tok = l.get("token", "")
+                info = requests.get("https://oauth2.googleapis.com/tokeninfo", params={"access_token": tok}, timeout=20)
+                j = info.json() if info.ok else {}
+                if not info.ok or (cid and j.get("aud") != cid and j.get("azp") != cid) or "youtube" not in j.get("scope", ""):
+                    log("youtube link for", uid, "is not valid, removed")
+                    self.st.delete("ytLink", uid)
+                    continue
+                r = requests.get("https://www.googleapis.com/youtube/v3/channels", params={"part": "id,snippet", "mine": "true"},
+                                 headers={"Authorization": "Bearer " + tok}, timeout=20)
+                items = r.json().get("items", []) if r.ok else []
+                if not items:
+                    log("youtube link for", uid, "has no channel")
+                    self.st.delete("ytLink", uid)
+                    continue
+                ch = items[0]
+                sid = "yt_" + ch["id"]
+                for oid, o in list(self.streamers(force=True).items()):
+                    if o.get("plat") == "youtube" and oid != sid and o.get("uid") == uid:
+                        self.st.delete("streamers", oid)
+                        self.cache.pop(oid, None)
+                old = self.cache.get(sid, {})
+                self.write(sid, {"plat": "youtube", "ch": ch["id"], "chId": ch["id"], "name": ch["snippet"].get("title", ""),
+                                 "uid": uid, "jname": self.jname(uid) or l.get("name", ""), "live": old.get("live", False),
+                                 "onChess": old.get("onChess", False), "offSince": old.get("offSince", 0), "title": old.get("title", ""),
+                                 "game": "", "vid": old.get("vid", ""), "checked": self.ms(), "last": old.get("last", 0), "t": self.ms()})
+                self.st.delete("ytLink", uid)
+                log("linked youtube", ch["snippet"].get("title"), "to", uid)
+            except Exception as e:
+                log("youtube link error", uid, e)
+
     # 2 + 3 + 4. live status and chess check
     def decide(self, sid, s, live, title, game, thumb, in_jesst, twitch_chess):
         now_ms = self.ms()
@@ -349,15 +387,15 @@ class Checker:
         self.vod_at[sid] = self.now()
         try:
             v = self.tw.helix("videos", [("user_id", s["chId"]), ("type", "archive"), ("first", "1")])
-            vid = ""
+            vid, vat = "", 0
             if v:
                 from datetime import datetime
                 started = datetime.fromisoformat(x.get("started_at", "").replace("Z", "+00:00")).timestamp() if x.get("started_at") else 0
                 made = datetime.fromisoformat(v[0].get("created_at", "").replace("Z", "+00:00")).timestamp() if v[0].get("created_at") else 0
                 if made and (not started or made >= started - 900):
-                    vid = v[0]["id"]
+                    vid, vat = v[0]["id"], int(made * 1000)
             if vid != s.get("vod", ""):
-                self.write(sid, {"vod": vid})
+                self.write(sid, {"vod": vid, "vodAt": vat})
         except Exception as e:
             log("vod lookup failed", sid, e)
 
@@ -388,7 +426,7 @@ class Checker:
                         self.cache[sid]["viewers"] = x.get("viewer_count")
                         self.find_vod(sid, s, x)
                     elif s.get("vod"):
-                        self.write(sid, {"vod": ""})
+                        self.write(sid, {"vod": "", "vodAt": 0})
             except Exception as e:
                 self.msgs.append("Twitch error: %s" % e)
                 log("twitch error", e)
@@ -452,6 +490,7 @@ def main():
     while True:
         t0 = time.time()
         c.process_links()
+        c.process_yt_links()
         c.check_once()
         if time.time() - beat > 280:
             c.heartbeat()
