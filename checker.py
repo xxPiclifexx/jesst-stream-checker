@@ -255,6 +255,7 @@ class Checker:
         self.last_write, self.last_detect, self.feed_at, self.feed = {}, {}, {}, {}
         self.names = {}
         self.msgs = []
+        self.vod_at = {}
 
     def ms(self):
         return int(self.now() * 1000)
@@ -341,6 +342,25 @@ class Checker:
             upd["checked"] = now_ms
             self.write(sid, upd)
 
+    def find_vod(self, sid, s, x):
+        """The recording of the broadcast that is live right now (lets viewers rewind). Checked every ~10 minutes."""
+        if s.get("vod") and self.now() - self.vod_at.get(sid, 0) < 600:
+            return
+        self.vod_at[sid] = self.now()
+        try:
+            v = self.tw.helix("videos", [("user_id", s["chId"]), ("type", "archive"), ("first", "1")])
+            vid = ""
+            if v:
+                from datetime import datetime
+                started = datetime.fromisoformat(x.get("started_at", "").replace("Z", "+00:00")).timestamp() if x.get("started_at") else 0
+                made = datetime.fromisoformat(v[0].get("created_at", "").replace("Z", "+00:00")).timestamp() if v[0].get("created_at") else 0
+                if made and (not started or made >= started - 900):
+                    vid = v[0]["id"]
+            if vid != s.get("vod", ""):
+                self.write(sid, {"vod": vid})
+        except Exception as e:
+            log("vod lookup failed", sid, e)
+
     def jesst_players(self):
         uids = set()
         try:
@@ -366,6 +386,9 @@ class Checker:
                                 s.get("uid") in in_game, bool(x and x.get("game_name", "").lower() == "chess"))
                     if x:
                         self.cache[sid]["viewers"] = x.get("viewer_count")
+                        self.find_vod(sid, s, x)
+                    elif s.get("vod"):
+                        self.write(sid, {"vod": ""})
             except Exception as e:
                 self.msgs.append("Twitch error: %s" % e)
                 log("twitch error", e)
