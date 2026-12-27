@@ -15,7 +15,7 @@ import ast, io, json, os, re, sys, time, xml.etree.ElementTree as ET
 
 import requests
 
-UA = {"User-Agent": "jesst-stream-checker/1.0 (+https://chess-46d54.web.app)"}
+UA = {"User-Agent": "jesst-stream-checker/1.0 (+https://jesst.org)"}
 CHESS_WORDS = re.compile(r"chess|jesst|ajedrez|schach|[ée]checs|xadrez|scacchi|szachy|satran[cç]|шахмат|체스|チェス|国际象棋", re.I)
 EVERY = 90            # seconds between checks inside one run
 DETECT_EVERY = 170    # seconds between detector looks at the same stream
@@ -278,6 +278,31 @@ class Checker:
         self.cache.setdefault(sid, {}).update(data)
         self.last_write[sid] = self.now()
 
+    # profile pictures for the linked-account cards (fills in any that are missing, once per run)
+    def backfill_pics(self):
+        try:
+            S = self.streamers(force=True)
+            tw = [(sid, s) for sid, s in S.items() if s.get("plat") == "twitch" and not s.get("pic") and s.get("chId")]
+            if tw and self.tw.ok():
+                for k in range(0, len(tw), 100):
+                    U = self.tw.users([s["chId"] for _, s in tw[k:k + 100]])
+                    for sid, s in tw[k:k + 100]:
+                        pic = (U.get(s["chId"]) or {}).get("profile_image_url", "")
+                        if pic:
+                            self.st.set("streamers", sid, {"pic": pic})
+                            self.cache.setdefault(sid, {})["pic"] = pic
+            yt = [(sid, s) for sid, s in S.items() if s.get("plat") == "youtube" and not s.get("pic") and s.get("chId")]
+            if yt and self.yt.ok():
+                for k in range(0, len(yt), 50):
+                    items = self.yt.api("channels", {"part": "snippet", "id": ",".join(s["chId"] for _, s in yt[k:k + 50])})
+                    pics = {i["id"]: ((i["snippet"].get("thumbnails") or {}).get("default") or {}).get("url", "") for i in items}
+                    for sid, s in yt[k:k + 50]:
+                        if pics.get(s["chId"]):
+                            self.st.set("streamers", sid, {"pic": pics[s["chId"]]})
+                            self.cache.setdefault(sid, {})["pic"] = pics[s["chId"]]
+        except Exception as e:
+            log("pictures:", e)
+
     # 1. Twitch links
     def process_links(self):
         if not self.tw.ok():
@@ -299,7 +324,7 @@ class Checker:
                         self.st.delete("streamers", oid)
                         self.cache.pop(oid, None)
                 old = self.cache.get(sid, {})
-                self.write(sid, {"plat": "twitch", "ch": who["login"], "chId": who["id"], "name": info.get("display_name") or who["login"],
+                self.write(sid, {"plat": "twitch", "ch": who["login"], "chId": who["id"], "name": info.get("display_name") or who["login"], "pic": info.get("profile_image_url", ""),
                                  "uid": uid, "jname": self.jname(uid) or l.get("name", ""), "live": old.get("live", False),
                                  "onChess": old.get("onChess", False), "offSince": old.get("offSince", 0), "title": old.get("title", ""),
                                  "game": old.get("game", ""), "vid": "", "checked": self.ms(), "last": old.get("last", 0), "t": self.ms()})
@@ -337,7 +362,7 @@ class Checker:
                         self.st.delete("streamers", oid)
                         self.cache.pop(oid, None)
                 old = self.cache.get(sid, {})
-                self.write(sid, {"plat": "youtube", "ch": ch["id"], "chId": ch["id"], "name": ch["snippet"].get("title", ""),
+                self.write(sid, {"plat": "youtube", "ch": ch["id"], "chId": ch["id"], "name": ch["snippet"].get("title", ""), "pic": ((ch["snippet"].get("thumbnails") or {}).get("default") or {}).get("url", ""),
                                  "uid": uid, "jname": self.jname(uid) or l.get("name", ""), "live": old.get("live", False),
                                  "onChess": old.get("onChess", False), "offSince": old.get("offSince", 0), "title": old.get("title", ""),
                                  "game": "", "vid": old.get("vid", ""), "checked": self.ms(), "last": old.get("last", 0), "t": self.ms()})
@@ -518,6 +543,7 @@ def main():
     c = Checker(store, tw, yt, det)
     end = time.time() + int(os.environ.get("RUN_SECONDS", "270"))
     beat = 0
+    c.backfill_pics()
     while True:
         t0 = time.time()
         c.process_links()
